@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
 import re
 import shlex
+import socket
+import ssl
 import sys
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -30,6 +33,15 @@ AI_TIMEOUT_SECONDS = 2700
 AI_CONCURRENCY = 2
 _MCP_PROTOCOL_VERSION = "2026-07-28"
 _HEARTBEAT_SECONDS = 30
+_MCP_METHODS = frozenset({"initialize", "notifications/initialized", "tools/call", "tools/list"})
+_TRANSPORT_STEPS = {
+    "connect_tcp": "tcp_connect",
+    "setup_socks5_connection": "proxy_connect",
+    "start_tls": "tls",
+    "receive_response_headers": "response_headers",
+    "receive_response_body": "response_body",
+}
+_DNS_ERROR_NAMES = {code: name for name, code in vars(socket).items() if name.startswith("EAI_")}
 
 
 @dataclass
@@ -402,6 +414,33 @@ def _duration(seconds: float) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
+def _exception_chain(error: BaseException) -> Iterator[BaseException]:
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        cause = current.__cause__
+        if cause is None and not current.__suppress_context__:
+            cause = current.__context__
+        if cause is not None:
+            pending.append(cause)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(reversed(current.exceptions))
+
+
+@dataclass
+class _McpHttpDiagnostic:
+    method: str = "unknown"
+    peer: str = "unknown"
+    step: str = "not_started"
+    status: int | None = None
+    failure: tuple[str, str] | None = None
+
+
 @dataclass
 class _BatchProgress:
     category: str
@@ -436,10 +475,14 @@ class _BatchProgress:
 
 
 @protect_logs(lambda settings, *args, **kwargs: settings.token)
-async def ask_chai(settings: Settings, question: str, *, progress: _BatchProgress | None = None) -> str:
+async def ask_chai(
+    settings: Settings, question: str, *, progress: _BatchProgress | None = None,
+    batch_deadline: asyncio.Timeout | None = None,
+) -> str:
     """Keep the SDK optional so missing MCP dependencies still allow a report."""
     try:
         import anyio
+        import httpcore2
         import httpx2
         from fastmcp import Client
         from fastmcp.client.auth import BearerAuth
@@ -465,6 +508,21 @@ async def ask_chai(settings: Settings, question: str, *, progress: _BatchProgres
             anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream,
         ))
 
+    def failure_details(exc: BaseException, step: str) -> tuple[str, str]:
+        causes = tuple(_exception_chain(exc))
+        for cause in causes:
+            if isinstance(cause, socket.gaierror):
+                return "dns", _DNS_ERROR_NAMES.get(cause.errno, "gaierror")
+        for cause in causes:
+            if isinstance(cause, ssl.SSLError):
+                return "tls", type(cause).__name__
+            if isinstance(cause, OSError) and cause.errno in errno.errorcode:
+                return step, errno.errorcode[cause.errno]
+        for cause in causes:
+            if isinstance(cause, (httpx2.ConnectError, httpcore2.ConnectError)):
+                return "connect_unknown", type(cause).__name__
+        return step, type(exc).__name__
+
     def diagnostic(exc: Exception) -> str:
         if isinstance(exc, ExceptionGroup):
             return "; ".join(dict.fromkeys(diagnostic(child) for child in exc.exceptions))
@@ -482,40 +540,112 @@ async def ask_chai(settings: Settings, question: str, *, progress: _BatchProgres
                 405: "HTTP method rejected; check that the URL is an MCP endpoint.",
                 429: "The service is at its request/capacity limit.",
             }.get(status, "The server returned an HTTP error.")
-            return f"HTTP {status} {exc.response.reason_phrase}. {hint}"
+            return f"HTTP {status}. {hint}"
+        if isinstance(exc, (httpx2.RequestError, httpx2.InvalidURL, OSError,
+                            anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream)):
+            # Report warnings are also printed in CI. Transport messages may contain raw peer names or URLs.
+            error_type = type(exc).__name__
+            _, code = failure_details(exc, "unknown")
+            return error_type if code == error_type else f"{error_type} ({code})"
         return _safe_detail(f"{type(exc).__name__}: {exc}", settings.token)
 
+    category = progress.category if progress else "request"
+    last_http = _McpHttpDiagnostic()
+
     async def guard_request(request):
-        if request.url != httpx2.URL(settings.url):
+        nonlocal last_http
+        if request.url != endpoint:
             raise ChaiUnavailable("Refused an MCP request outside the configured endpoint.")
         content = (await request.aread()).decode("utf-8", errors="replace")
         values = [str(request.url), content, *(value for name, value in request.headers.multi_items()
                                              if name.lower() != "authorization")]
         if any(redact_token(value, settings.token) != value for value in values):
             raise ChaiUnavailable("Refused an MCP request containing credentials outside its Authorization header.")
+        method = request.headers.get("Mcp-Method")
+        http = _McpHttpDiagnostic(method=method if method in _MCP_METHODS else "unknown", step="request")
+        last_http = http
+        request.extensions["chai_mcp_diagnostic"] = http
+        logger.debug("chai_mcp batch=%s phase=%s method=%s stage=request", category, phase, http.method)
+
+        async def trace(event: str, info: dict) -> None:
+            nonlocal last_http
+            _, _, suffix = event.partition(".")
+            operation, _, outcome = suffix.partition(".")
+            step = _TRANSPORT_STEPS.get(operation)
+            if step is None:
+                return
+            last_http = http
+            http.step = step
+            if operation == "connect_tcp" and outcome == "started":
+                host, port = info.get("host"), info.get("port")
+                if isinstance(host, str) and isinstance(port, int):
+                    http.peer = "endpoint" if (host.lower(), port) == endpoint_peer else "proxy"
+                http.failure = None
+            if outcome == "failed" and isinstance(info.get("exception"), Exception):
+                # The SDK can drop the original cause while surfacing a transport failure.
+                http.failure = failure_details(info["exception"], step)
+            if outcome == "complete":
+                http.failure = None
+
+        request.extensions.setdefault("trace", trace)
+
+    async def log_response_headers(response):
+        nonlocal last_http
+        http = response.request.extensions["chai_mcp_diagnostic"]
+        last_http = http
+        http.step = "response_headers"
+        http.status = response.status_code
+        logger.debug("chai_mcp batch=%s phase=%s method=%s stage=response_headers peer=%s http_status=%d",
+                     category, phase, http.method, http.peer, http.status)
 
     def http_client(**options):
         options["follow_redirects"] = False
         options.setdefault("timeout", httpx2.Timeout(30.0, read=max(300.0, settings.timeout)))
-        options["event_hooks"] = {"request": [guard_request]}
+        options["event_hooks"] = {"request": [guard_request], "response": [log_response_headers]}
         return httpx2.AsyncClient(**options)
 
+    def log_failure(level: int, exc: BaseException, *, error: str | None = None) -> None:
+        if error is not None:
+            stage = last_http.step
+        else:
+            stage, error = last_http.failure or failure_details(exc, last_http.step)
+        status = exc.response.status_code if isinstance(exc, httpx2.HTTPStatusError) else last_http.status
+        logger.log(level, "chai_mcp batch=%s protocol=%s phase=%s method=%s stage=%s peer=%s error=%s "
+                   "elapsed_ms=%d http_status=%s transport_step=%s", category, _MCP_PROTOCOL_VERSION, phase,
+                   last_http.method, stage, last_http.peer, error, (time.monotonic() - started) * 1000,
+                   status if status is not None else "none", last_http.step)
+
     question = redact_token(question, settings.token)
-    transport = StreamableHttpTransport(settings.url, httpx_client_factory=http_client)
+    started = time.monotonic()
+    phase = "mcp_initialize"
+    deadline = asyncio.timeout(settings.timeout)
     try:
-        async with asyncio.timeout(settings.timeout):
-            async with Client(
-                transport, auth=BearerAuth(settings.token), timeout=settings.timeout, mode=_MCP_PROTOCOL_VERSION,
-            ) as client:
-                result = await client.call_tool(
-                    "ask_persona", {"question": question}, timeout=settings.timeout,
-                    raise_on_error=False, progress_handler=progress.on_progress if progress else None,
-                )
-    except TimeoutError:
-        raise ChaiUnavailable(f"Chai exceeded its {settings.timeout:g}-second request budget.") from None
+        endpoint = httpx2.URL(settings.url)
+        endpoint_peer = (endpoint.raw_host.decode("ascii"), 443 if endpoint.port is None else endpoint.port)
+        transport = StreamableHttpTransport(settings.url, httpx_client_factory=http_client)
+        async with deadline, Client(
+            transport, auth=BearerAuth(settings.token), timeout=settings.timeout, mode=_MCP_PROTOCOL_VERSION,
+        ) as client:
+            phase = "mcp_call_tool"
+            result = await client.call_tool(
+                "ask_persona", {"question": question}, timeout=settings.timeout,
+                raise_on_error=False, progress_handler=progress.on_progress if progress else None,
+            )
+            phase = "mcp_close"
+    except TimeoutError as exc:
+        reason = f"Chai exceeded its {settings.timeout:g}-second request budget."
+        log_failure(logging.WARNING, exc, error="request_timeout" if deadline.expired() else None)
+        raise ChaiUnavailable(reason) from None
+    except asyncio.CancelledError as exc:
+        if batch_deadline is not None and batch_deadline.expired():
+            log_failure(logging.WARNING, exc, error="batch_timeout")
+        else:
+            log_failure(logging.DEBUG, exc, error="cancelled")
+        raise
     except Exception as exc:
         if not expected(exc):
             raise
+        log_failure(logging.WARNING, exc)
         raise ChaiUnavailable(
             f"Chai MCP {_MCP_PROTOCOL_VERSION} could not complete the request. Reason: {diagnostic(exc)}"
         ) from None
@@ -538,6 +668,12 @@ async def analyze_targets(
 ) -> AnalysisResult:
     """Investigate two categories, with one follow-up each for error-free budget deferrals."""
     result = AnalysisResult(requested=len(targets["blocking_jobs"]) + len(targets["sippy_jobs"]))
+    if result.requested and ask is None:
+        endpoint = urlparse(settings.url)
+        host = endpoint.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        print(redact_token(f"{endpoint.scheme}://{host}", settings.token), flush=True)
     semaphore = asyncio.Semaphore(min(settings.concurrency, AI_CONCURRENCY))
 
     def checkpoint() -> None:
@@ -576,14 +712,15 @@ async def analyze_targets(
                                       deferred_notes=deferred_notes, final_attempt=bool(attempt))
                 prompt = redact_token(prompt, settings.token)
                 try:
-                    async with _BatchProgress(category, settings) as progress, asyncio.timeout(settings.timeout):
+                    async with _BatchProgress(category, settings) as progress, asyncio.timeout(settings.timeout) as deadline:
                         text = (await ask(settings, prompt) if ask is not None
-                                else await ask_chai(settings, prompt, progress=progress))
+                                else await ask_chai(settings, prompt, progress=progress, batch_deadline=deadline))
                         response = validate_batch(redact_token(text, settings.token), batch, sippy=sippy)
                 except TimeoutError:
+                    reason = f"Chai {category} batch exceeded the {settings.timeout:g}-second investigation budget."
+                    logger.warning("%s", reason)
                     for target in batch:
-                        warn(f"Chai {category} batch exceeded the {settings.timeout:g}-second investigation budget.",
-                             target[key_field])
+                        warn(reason, target[key_field])
                     checkpoint()
                     return
                 except (ChaiUnavailable, InvalidAnalysis) as exc:
