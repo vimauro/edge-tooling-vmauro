@@ -44,9 +44,9 @@ def main(ctx, **options):
             webbrowser.open(output.html_path.resolve().as_uri())
         return
 
-    # Do not expose SDK request details even when collector --verbose is used.
-    for name in ("fastmcp", "httpx", "httpcore", "httpx2", "httpcore2", "mcp"):
-        logging.getLogger(name).setLevel(logging.WARNING)
+    # SDK warnings and exceptions can include raw HTTP data. Use the monitor's own diagnostics.
+    for name in ("fastmcp.client", "httpx", "httpcore", "httpx2", "httpcore2", "mcp"):
+        logging.getLogger(name).setLevel(logging.CRITICAL + 1)
 
     settings, warnings = Settings.from_environment()
     for stream in output.report.streams:

@@ -3,6 +3,8 @@
 import asyncio
 import json
 import logging
+import re
+import socket
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
@@ -611,6 +613,19 @@ def test_heartbeat_reports_elapsed_and_last_update_age(monkeypatch, caplog):
     assert "elapsed 01:30 / 45:00; last Chai update 01:20 ago" in caplog.text
 
 
+def mock_mcp_http(monkeypatch, respond, **client_options):
+    class MockClient(httpx2.AsyncClient):
+        def __init__(self, **options):
+            super().__init__(transport=httpx2.MockTransport(respond), **(options | client_options))
+
+    monkeypatch.setattr(httpx2, "AsyncClient", MockClient)
+
+
+def http_events(caplog):
+    return [dict(field.split("=", 1) for field in message.split()[1:])
+            for message in caplog.messages if message.startswith("chai_mcp_http ")]
+
+
 @pytest.mark.parametrize("valid_tool_list", [True, False])
 def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_tool_list):
     requests = []
@@ -645,16 +660,16 @@ def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_too
         }}
         result["content"] = [{"type": "text", "text": json.dumps(answer())}]
         reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
-        return httpx2.Response(200, headers={"Content-Type": "text/event-stream"}, text=(
+        return httpx2.Response(200, headers={
+            "Content-Type": "Text/Event-Stream; charset=utf-8; opaque=private-content-type",
+            "Set-Cookie": "private-cookie=value",
+        }, text=(
             ": keepalive\n\n"
             f"event: message\ndata: {json.dumps(progress)}\n\n"
             f"event: message\ndata: {json.dumps(reply)}\n\n"
         ))
 
-    real_http_client = httpx2.AsyncClient
-    monkeypatch.setattr(httpx2, "AsyncClient", lambda **options: real_http_client(
-        transport=httpx2.MockTransport(respond), **options,
-    ))
+    mock_mcp_http(monkeypatch, respond)
 
     async def run():
         config = settings(timeout=3)
@@ -669,9 +684,24 @@ def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_too
                 asyncio.run(run())
     assert [request["method"] for request in requests] == ["tools/call", "tools/list"]
     assert "Chai [blocking-jobs]: Reading artifacts" in caplog.text
+    events = http_events(caplog)
+    assert len(events) == 4
+    ids = set()
+    for operation, content_type in (("tools/call", "text/event-stream"), ("tools/list", "application/json")):
+        attempt, response = (event for event in events if event["mcp_operation"] == operation)
+        correlation_id = attempt["correlation_id"]
+        assert re.fullmatch(r"[0-9a-f]{32}", correlation_id)
+        ids.add(correlation_id)
+        common = {"http_method": "POST", "endpoint": "chai-mcp", "mcp_operation": operation,
+                  "correlation_id": correlation_id}
+        assert attempt == {"event": "attempt", **common}
+        assert response == {"event": "response", **common, "http_status": "200",
+                            "elapsed_ms": response["elapsed_ms"], "content_type": content_type}
+        assert int(response["elapsed_ms"]) >= 0
+    assert len(ids) == 2
 
 
-def test_http_mcp_unsupported_version_does_not_fall_back(monkeypatch):
+def test_http_mcp_unsupported_version_does_not_fall_back(monkeypatch, caplog):
     requests = []
 
     async def respond(request):
@@ -682,13 +712,78 @@ def test_http_mcp_unsupported_version_does_not_fall_back(monkeypatch):
             "error": {"code": -32022, "message": "Unsupported protocol version: 2026-07-28"},
         })
 
-    real_http_client = httpx2.AsyncClient
-    monkeypatch.setattr(httpx2, "AsyncClient", lambda **options: real_http_client(
-        transport=httpx2.MockTransport(respond), **options,
-    ))
-    with pytest.raises(ChaiUnavailable, match="Unsupported protocol version: 2026-07-28"):
+    mock_mcp_http(monkeypatch, respond)
+    with caplog.at_level(logging.INFO, logger=analysis.__name__), pytest.raises(
+        ChaiUnavailable, match="Unsupported protocol version: 2026-07-28",
+    ):
         asyncio.run(ask_chai(settings(timeout=3), "investigate"))
     assert requests == ["tools/call"]
+    attempt, response = http_events(caplog)
+    assert response["event"] == "response"
+    assert response["http_status"] == "400"
+    assert response["correlation_id"] == attempt["correlation_id"]
+
+
+@pytest.mark.parametrize(("stage", "code"), [
+    ("dns", "EAI_NONAME"), ("connect", "connect_error"), ("tls", "connect_timeout"), ("read", "read_timeout"),
+])
+def test_http_mcp_logs_transport_failures_without_status(monkeypatch, caplog, stage, code):
+    async def respond(request):
+        detail = "https://private-peer.example/path?secret=hidden-query private-error-info"
+        if stage == "dns":
+            raise httpx2.ConnectError(detail) from socket.gaierror(socket.EAI_NONAME, detail)
+        if stage == "tls":
+            await request.extensions["trace"]("connection.start_tls.started", {})
+            raise httpx2.ConnectTimeout(detail)
+        if stage == "read":
+            raise httpx2.ReadTimeout(detail)
+        raise httpx2.ConnectError(detail)
+
+    mock_mcp_http(monkeypatch, respond)
+    with caplog.at_level(logging.INFO, logger=analysis.__name__), pytest.raises(ChaiUnavailable):
+        asyncio.run(ask_chai(settings(timeout=0.25), "private-question"))
+    attempt, failure = http_events(caplog)
+    assert attempt["event"] == "attempt"
+    assert failure == {**attempt, "event": "failure", "stage": stage, "error": code,
+                       "elapsed_ms": failure["elapsed_ms"]}
+    assert int(failure["elapsed_ms"]) >= 0
+
+
+def test_http_mcp_logs_stream_read_failure_with_status(monkeypatch, caplog):
+    async def respond(request):
+        class DroppedStream(httpx2.AsyncByteStream):
+            async def __aiter__(self):
+                yield b": private-response-body\n\n"
+                error = httpx2.ReadError("private-stream-error")
+                trace = request.extensions["trace"]
+                await trace("http11.receive_response_body.started", {})
+                await trace("http11.receive_response_body.failed", {"exception": error})
+                raise error
+
+        return httpx2.Response(200, stream=DroppedStream(), headers={"Content-Type": "text/event-stream"})
+
+    mock_mcp_http(monkeypatch, respond)
+    with caplog.at_level(logging.INFO, logger=analysis.__name__), pytest.raises(ChaiUnavailable):
+        asyncio.run(ask_chai(settings(timeout=0.25), "private-question"))
+    attempt, response, failure = http_events(caplog)
+    assert [attempt["event"], response["event"], failure["event"]] == ["attempt", "response", "failure"]
+    assert {attempt["correlation_id"], response["correlation_id"], failure["correlation_id"]} == {
+        attempt["correlation_id"],
+    }
+    assert failure["http_status"] == "200"
+    assert failure["stage"] == "read"
+    assert failure["error"] == "read_error"
+    assert "private-" not in " ".join(str(event) for event in (attempt, response, failure))
+
+
+def test_http_mcp_guard_runs_before_attempt_is_logged(monkeypatch, caplog):
+    async def respond(request):
+        pytest.fail("The credential guard allowed an unsafe request")
+
+    mock_mcp_http(monkeypatch, respond, headers={"Cookie": "synthetic-secret"})
+    with caplog.at_level(logging.INFO, logger=analysis.__name__), pytest.raises(ChaiUnavailable):
+        asyncio.run(ask_chai(settings(timeout=0.25), "investigate"))
+    assert not http_events(caplog)
 
 
 def test_missing_mcp_dependency_does_not_stop_analysis_pipeline(report, monkeypatch):
@@ -776,11 +871,12 @@ def test_nested_transport_reason_redacts_url_and_bearer_credentials(monkeypatch)
             pass
 
         async def __aenter__(self):
-            cause = ExceptionGroup("connection errors", [httpx2.ConnectError(
+            error = httpx2.ConnectError(
                 "DNS lookup failed for https://name:hidden-password@chai.example/mcp?signature=hidden-query#hidden-fragment "
                 "Authorization: Bearer synthetic-secret",
-            )])
-            raise RuntimeError("Client failed to connect") from cause
+            )
+            error.__cause__ = socket.gaierror(socket.EAI_NONAME, str(error))
+            raise RuntimeError("Client failed to connect") from ExceptionGroup("connection errors", [error])
 
         async def __aexit__(self, *args):
             pass

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from payload_monitor.__main__ import _collect_jobs_by_type
 from payload_monitor.job_health import priority_sippy_findings, sippy_findings
@@ -34,12 +35,16 @@ AI_CONCURRENCY = 2
 _MCP_PROTOCOL_VERSION = "2026-07-28"
 _HEARTBEAT_SECONDS = 30
 _MCP_METHODS = frozenset({"initialize", "notifications/initialized", "tools/call", "tools/list"})
-_TRANSPORT_STEPS = {
-    "connect_tcp": "tcp_connect",
-    "setup_socks5_connection": "proxy_connect",
+_HTTP_METHODS = frozenset({"DELETE", "GET", "POST"})
+_HTTP_CONTENT_TYPES = frozenset({"application/json", "application/problem+json", "text/event-stream", "text/html",
+                                 "text/plain"})
+_TRANSPORT_STAGES = {
+    "connect_tcp": "connect",
+    "setup_socks5_connection": "connect",
     "start_tls": "tls",
-    "receive_response_headers": "response_headers",
-    "receive_response_body": "response_body",
+    "send_request_headers": "connect",
+    "receive_response_headers": "read",
+    "receive_response_body": "read",
 }
 _DNS_ERROR_NAMES = {code: name for name, code in vars(socket).items() if name.startswith("EAI_")}
 
@@ -433,12 +438,21 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
 
 
 @dataclass
-class _McpHttpDiagnostic:
-    method: str = "unknown"
-    peer: str = "unknown"
-    step: str = "not_started"
+class _McpHttpAttempt:
+    method: str
+    operation: str
+    correlation_id: str = field(default_factory=lambda: uuid4().hex)
+    started: float = field(default_factory=time.monotonic)
+    stage: str = "connect"
     status: int | None = None
-    failure: tuple[str, str] | None = None
+    failure_logged: bool = False
+
+    def log(self, level: int, event: str, details: str = "") -> None:
+        logger.log(level, "chai_mcp_http event=%s http_method=%s endpoint=chai-mcp mcp_operation=%s correlation_id=%s%s",
+                   event, self.method, self.operation, self.correlation_id, details)
+
+    def elapsed_ms(self) -> int:
+        return int((time.monotonic() - self.started) * 1000)
 
 
 @dataclass
@@ -508,20 +522,39 @@ async def ask_chai(
             anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream,
         ))
 
-    def failure_details(exc: BaseException, step: str) -> tuple[str, str]:
+    def failure_details(exc: Exception, stage: str) -> tuple[str, str]:
         causes = tuple(_exception_chain(exc))
         for cause in causes:
             if isinstance(cause, socket.gaierror):
-                return "dns", _DNS_ERROR_NAMES.get(cause.errno, "gaierror")
+                return "dns", _DNS_ERROR_NAMES.get(cause.errno, "dns_error")
         for cause in causes:
+            if isinstance(cause, ssl.SSLCertVerificationError):
+                return "tls", "certificate_verification_failed"
             if isinstance(cause, ssl.SSLError):
-                return "tls", type(cause).__name__
-            if isinstance(cause, OSError) and cause.errno in errno.errorcode:
-                return step, errno.errorcode[cause.errno]
+                return "tls", "tls_error"
+        if isinstance(exc, (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError, httpx2.DecodingError,
+                            httpcore2.ReadError, httpcore2.ReadTimeout, httpcore2.RemoteProtocolError)):
+            stage = "read"
+        elif isinstance(exc, (httpx2.ProxyError, httpx2.PoolTimeout)):
+            stage = "connect"
         for cause in causes:
-            if isinstance(cause, (httpx2.ConnectError, httpcore2.ConnectError)):
-                return "connect_unknown", type(cause).__name__
-        return step, type(exc).__name__
+            if isinstance(cause, OSError) and cause.errno in errno.errorcode:
+                return stage, errno.errorcode[cause.errno]
+        for error_types, code in (
+            ((httpx2.ReadTimeout, httpcore2.ReadTimeout), "read_timeout"),
+            ((httpx2.ReadError, httpcore2.ReadError), "read_error"),
+            ((httpx2.RemoteProtocolError, httpcore2.RemoteProtocolError), "remote_protocol_error"),
+            ((httpx2.ConnectTimeout,), "connect_timeout"),
+            ((httpx2.ConnectError,), "connect_error"),
+            ((httpx2.ProxyError,), "proxy_error"),
+            ((httpx2.PoolTimeout,), "pool_timeout"),
+            ((httpx2.WriteError,), "write_error"),
+            ((httpx2.WriteTimeout,), "write_timeout"),
+            ((httpx2.DecodingError,), "decoding_error"),
+        ):
+            if isinstance(exc, error_types):
+                return stage, code
+        return stage, "transport_error"
 
     def diagnostic(exc: Exception) -> str:
         if isinstance(exc, ExceptionGroup):
@@ -545,15 +578,15 @@ async def ask_chai(
                             anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream)):
             # Report warnings are also printed in CI. Transport messages may contain raw peer names or URLs.
             error_type = type(exc).__name__
-            _, code = failure_details(exc, "unknown")
-            return error_type if code == error_type else f"{error_type} ({code})"
+            stage, code = failure_details(exc, "connect")
+            if stage == "dns":
+                return f"{error_type} (DNS lookup failed: {code})"
+            return f"{error_type} ({code})"
         return _safe_detail(f"{type(exc).__name__}: {exc}", settings.token)
 
     category = progress.category if progress else "request"
-    last_http = _McpHttpDiagnostic()
 
     async def guard_request(request):
-        nonlocal last_http
         if request.url != endpoint:
             raise ChaiUnavailable("Refused an MCP request outside the configured endpoint.")
         content = (await request.aread()).decode("utf-8", errors="replace")
@@ -561,59 +594,63 @@ async def ask_chai(
                                              if name.lower() != "authorization")]
         if any(redact_token(value, settings.token) != value for value in values):
             raise ChaiUnavailable("Refused an MCP request containing credentials outside its Authorization header.")
-        method = request.headers.get("Mcp-Method")
-        http = _McpHttpDiagnostic(method=method if method in _MCP_METHODS else "unknown", step="request")
-        last_http = http
-        request.extensions["chai_mcp_diagnostic"] = http
-        logger.debug("chai_mcp batch=%s phase=%s method=%s stage=request", category, phase, http.method)
+
+    def log_http_failure(http: _McpHttpAttempt, exc: Exception) -> None:
+        if http.failure_logged:
+            return
+        http.failure_logged = True
+        stage, code = failure_details(exc, http.stage)
+        status = f" http_status={http.status}" if http.status is not None else ""
+        http.log(logging.WARNING, "failure", f" stage={stage} error={code} elapsed_ms={http.elapsed_ms()}{status}")
+
+    async def log_request_attempt(request):
+        operation = request.headers.get("Mcp-Method")
+        http = _McpHttpAttempt(
+            method=request.method if request.method in _HTTP_METHODS else "unknown",
+            operation=operation if operation in _MCP_METHODS else "unknown",
+        )
+        request.extensions["chai_mcp_attempt"] = http
+        http.log(logging.INFO, "attempt")
 
         async def trace(event: str, info: dict) -> None:
-            nonlocal last_http
             _, _, suffix = event.partition(".")
             operation, _, outcome = suffix.partition(".")
-            step = _TRANSPORT_STEPS.get(operation)
-            if step is None:
-                return
-            last_http = http
-            http.step = step
-            if operation == "connect_tcp" and outcome == "started":
-                host, port = info.get("host"), info.get("port")
-                if isinstance(host, str) and isinstance(port, int):
-                    http.peer = "endpoint" if (host.lower(), port) == endpoint_peer else "proxy"
-                http.failure = None
-            if outcome == "failed" and isinstance(info.get("exception"), Exception):
-                # The SDK can drop the original cause while surfacing a transport failure.
-                http.failure = failure_details(info["exception"], step)
-            if outcome == "complete":
-                http.failure = None
+            if outcome == "started" and operation in _TRANSPORT_STAGES:
+                http.stage = _TRANSPORT_STAGES[operation]
+            elif (operation == "receive_response_body" and outcome == "failed"
+                  and isinstance(exc := info.get("exception"), Exception)):
+                # The SDK can consume a streaming failure after AsyncClient.send returns.
+                log_http_failure(http, exc)
 
-        request.extensions.setdefault("trace", trace)
+        request.extensions["trace"] = trace
 
     async def log_response_headers(response):
-        nonlocal last_http
-        http = response.request.extensions["chai_mcp_diagnostic"]
-        last_http = http
-        http.step = "response_headers"
+        http = response.request.extensions["chai_mcp_attempt"]
+        http.stage = "read"
         http.status = response.status_code
-        logger.debug("chai_mcp batch=%s phase=%s method=%s stage=response_headers peer=%s http_status=%d",
-                     category, phase, http.method, http.peer, http.status)
+        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        content_type = media_type if media_type in _HTTP_CONTENT_TYPES else ("other" if media_type else "missing")
+        http.log(logging.INFO, "response", f" http_status={http.status} elapsed_ms={http.elapsed_ms()}"
+                 f" content_type={content_type}")
+
+    class LoggingClient(httpx2.AsyncClient):
+        async def send(self, request, **kwargs):
+            try:
+                return await super().send(request, **kwargs)
+            except (httpx2.RequestError, OSError) as exc:
+                if (http := request.extensions.get("chai_mcp_attempt")) is not None:
+                    log_http_failure(http, exc)
+                raise
 
     def http_client(**options):
         options["follow_redirects"] = False
         options.setdefault("timeout", httpx2.Timeout(30.0, read=max(300.0, settings.timeout)))
-        options["event_hooks"] = {"request": [guard_request], "response": [log_response_headers]}
-        return httpx2.AsyncClient(**options)
+        options["event_hooks"] = {"request": [guard_request, log_request_attempt], "response": [log_response_headers]}
+        return LoggingClient(**options)
 
     def log_failure(level: int, exc: BaseException, *, error: str | None = None) -> None:
-        if error is not None:
-            stage = last_http.step
-        else:
-            stage, error = last_http.failure or failure_details(exc, last_http.step)
-        status = exc.response.status_code if isinstance(exc, httpx2.HTTPStatusError) else last_http.status
-        logger.log(level, "chai_mcp batch=%s protocol=%s phase=%s method=%s stage=%s peer=%s error=%s "
-                   "elapsed_ms=%d http_status=%s transport_step=%s", category, _MCP_PROTOCOL_VERSION, phase,
-                   last_http.method, stage, last_http.peer, error, (time.monotonic() - started) * 1000,
-                   status if status is not None else "none", last_http.step)
+        logger.log(level, "chai_mcp batch=%s protocol=%s phase=%s error=%s elapsed_ms=%d", category,
+                   _MCP_PROTOCOL_VERSION, phase, error or type(exc).__name__, (time.monotonic() - started) * 1000)
 
     question = redact_token(question, settings.token)
     started = time.monotonic()
@@ -621,7 +658,6 @@ async def ask_chai(
     deadline = asyncio.timeout(settings.timeout)
     try:
         endpoint = httpx2.URL(settings.url)
-        endpoint_peer = (endpoint.raw_host.decode("ascii"), 443 if endpoint.port is None else endpoint.port)
         transport = StreamableHttpTransport(settings.url, httpx_client_factory=http_client)
         async with deadline, Client(
             transport, auth=BearerAuth(settings.token), timeout=settings.timeout, mode=_MCP_PROTOCOL_VERSION,
@@ -668,12 +704,6 @@ async def analyze_targets(
 ) -> AnalysisResult:
     """Investigate two categories, with one follow-up each for error-free budget deferrals."""
     result = AnalysisResult(requested=len(targets["blocking_jobs"]) + len(targets["sippy_jobs"]))
-    if result.requested and ask is None:
-        endpoint = urlparse(settings.url)
-        host = endpoint.hostname
-        if ":" in host:
-            host = f"[{host}]"
-        print(redact_token(f"{endpoint.scheme}://{host}", settings.token), flush=True)
     semaphore = asyncio.Semaphore(min(settings.concurrency, AI_CONCURRENCY))
 
     def checkpoint() -> None:
