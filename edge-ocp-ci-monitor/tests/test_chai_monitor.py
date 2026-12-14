@@ -114,13 +114,20 @@ def test_missing_endpoint_warning_does_not_expose_token(monkeypatch):
     assert "synthetic-secret" not in warnings[0]
 
 
-@pytest.mark.parametrize("url", ["ftp://example/mcp", "https://host:broken/mcp"])
+@pytest.mark.parametrize("url", [
+    "ftp://example/mcp",
+    "https://host:broken/mcp",
+    "https://user:private-value@chai.example/personas/edge/mcp",
+    "https://chai.example/personas/edge/mcp?token=private-value",
+    "https://chai.example/personas/edge/mcp#private-value",
+])
 def test_invalid_url_falls_back(monkeypatch, url):
     monkeypatch.setenv("CHAI_MCP_TOKEN", "synthetic-secret")
     monkeypatch.setenv("CHAI_MCP_URL", url)
     config, warnings = Settings.from_environment()
     assert config is None
     assert "CHAI_MCP_URL" in warnings[0]
+    assert "private-value" not in warnings[0]
 
 
 def test_token_not_in_settings_repr():
@@ -629,6 +636,7 @@ def http_events(caplog):
 @pytest.mark.parametrize("valid_tool_list", [True, False])
 def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_tool_list):
     requests = []
+    config = Settings("https://chai.example:8443/personas/edge/mcp", "synthetic-secret", timeout=3)
 
     async def respond(request):
         assert request.method == "POST"
@@ -672,7 +680,6 @@ def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_too
     mock_mcp_http(monkeypatch, respond)
 
     async def run():
-        config = settings(timeout=3)
         async with analysis._BatchProgress("blocking-jobs", config) as progress:
             return await ask_chai(config, "investigate", progress=progress)
 
@@ -692,8 +699,8 @@ def test_http_mcp_stateless_progress_and_response(monkeypatch, caplog, valid_too
         correlation_id = attempt["correlation_id"]
         assert re.fullmatch(r"[0-9a-f]{32}", correlation_id)
         ids.add(correlation_id)
-        common = {"http_method": "POST", "endpoint": "chai-mcp", "mcp_operation": operation,
-                  "correlation_id": correlation_id}
+        common = {"http_method": "POST", "endpoint": "chai-mcp", "endpoint_url": config.url,
+                  "mcp_operation": operation, "correlation_id": correlation_id}
         assert attempt == {"event": "attempt", **common}
         assert response == {"event": "response", **common, "http_status": "200",
                             "elapsed_ms": response["elapsed_ms"], "content_type": content_type}
@@ -728,6 +735,8 @@ def test_http_mcp_unsupported_version_does_not_fall_back(monkeypatch, caplog):
     ("dns", "EAI_NONAME"), ("connect", "connect_error"), ("tls", "connect_timeout"), ("read", "read_timeout"),
 ])
 def test_http_mcp_logs_transport_failures_without_status(monkeypatch, caplog, stage, code):
+    config = settings(timeout=0.25)
+
     async def respond(request):
         detail = "https://private-peer.example/path?secret=hidden-query private-error-info"
         if stage == "dns":
@@ -741,9 +750,10 @@ def test_http_mcp_logs_transport_failures_without_status(monkeypatch, caplog, st
 
     mock_mcp_http(monkeypatch, respond)
     with caplog.at_level(logging.INFO, logger=analysis.__name__), pytest.raises(ChaiUnavailable):
-        asyncio.run(ask_chai(settings(timeout=0.25), "private-question"))
+        asyncio.run(ask_chai(config, "private-question"))
     attempt, failure = http_events(caplog)
     assert attempt["event"] == "attempt"
+    assert attempt["endpoint_url"] == config.url
     assert failure == {**attempt, "event": "failure", "stage": stage, "error": code,
                        "elapsed_ms": failure["elapsed_ms"]}
     assert int(failure["elapsed_ms"]) >= 0

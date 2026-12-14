@@ -441,6 +441,7 @@ def _exception_chain(error: BaseException) -> Iterator[BaseException]:
 class _McpHttpAttempt:
     method: str
     operation: str
+    endpoint_url: str
     correlation_id: str = field(default_factory=lambda: uuid4().hex)
     started: float = field(default_factory=time.monotonic)
     stage: str = "connect"
@@ -448,8 +449,9 @@ class _McpHttpAttempt:
     failure_logged: bool = False
 
     def log(self, level: int, event: str, details: str = "") -> None:
-        logger.log(level, "chai_mcp_http event=%s http_method=%s endpoint=chai-mcp mcp_operation=%s correlation_id=%s%s",
-                   event, self.method, self.operation, self.correlation_id, details)
+        logger.log(level, "chai_mcp_http event=%s http_method=%s endpoint=chai-mcp endpoint_url=%s "
+                   "mcp_operation=%s correlation_id=%s%s",
+                   event, self.method, self.endpoint_url, self.operation, self.correlation_id, details)
 
     def elapsed_ms(self) -> int:
         return int((time.monotonic() - self.started) * 1000)
@@ -608,6 +610,7 @@ async def ask_chai(
         http = _McpHttpAttempt(
             method=request.method if request.method in _HTTP_METHODS else "unknown",
             operation=operation if operation in _MCP_METHODS else "unknown",
+            endpoint_url=endpoint_url,
         )
         request.extensions["chai_mcp_attempt"] = http
         http.log(logging.INFO, "attempt")
@@ -658,6 +661,11 @@ async def ask_chai(
     deadline = asyncio.timeout(settings.timeout)
     try:
         endpoint = httpx2.URL(settings.url)
+        # Source the log address from configuration. Exclude userinfo, query and fragment explicitly.
+        configured_url = urlparse(settings.url)
+        endpoint_url = configured_url._replace(
+            netloc=configured_url.netloc.rsplit("@", 1)[-1], query="", fragment="",
+        ).geturl()
         transport = StreamableHttpTransport(settings.url, httpx_client_factory=http_client)
         async with deadline, Client(
             transport, auth=BearerAuth(settings.token), timeout=settings.timeout, mode=_MCP_PROTOCOL_VERSION,
