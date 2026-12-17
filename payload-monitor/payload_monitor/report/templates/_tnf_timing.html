@@ -1,0 +1,67 @@
+<section class="timing-section">
+  <h2>TNF Run Timelines</h2>
+  {% if tnf_timing_total > tnf_timing_runs|length %}
+  <p class="meta">Showing {{ tnf_timing_runs|length }} of {{ tnf_timing_total }} runs.</p>
+  {% endif %}
+  {% for item in tnf_timing_runs %}
+  <details class="tnf-timing-run">
+    <summary>
+      {{ item.row.start_time }} · OCP {{ item.row.release }} · {{ item.row.run_type|title }}
+      · CI {{ item.row.result }} · {{ item.coverage }} · {{ item.id }}
+    </summary>
+    <p>
+      {{ item.row.job_name }} · <a href="{{ item.prow_url }}">Prow run {{ item.id }}</a>
+      {% if item.row.variant %}<br>{{ item.row.variant.values()|join(' · ') }}{% endif %}
+    </p>
+    {% if item.latest_observation %}
+    {% set at, label, event = item.latest_observation %}
+    <p>Latest observed milestone (UTC) · {{ at }} · {{ label }} {{ event }}</p>
+    {% endif %}
+    <div class="tnf-timing-measurements">
+      {% for measurement in item.measurements %}
+      <div>
+        <strong>{{ measurement.label }}</strong>
+        {% for attempt in measurement.attempts %}
+        <div>{{ attempt.duration }} · {{ attempt.outcome }} · {{ attempt.stream }} · Attempt {{ attempt.attempt }}</div>
+        {% else %}
+        <div>Not measured</div>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+    {% if item.phases %}
+    <div class="timing-table-wrap">
+      <table class="timing-phases">
+        <thead><tr>
+          <th>Phase</th><th>Node</th><th>Attempt</th><th>Start (UTC)</th><th>End (UTC)</th>
+          <th>Elapsed</th><th>Outcome</th><th>Source</th>
+        </tr></thead>
+        <tbody>
+        {% for phase in item.phases %}
+          <tr>
+            <td>{{ phase.label }}</td><td>{{ phase.node or '—' }}</td><td>{{ phase.attempt }}</td>
+            <td>{{ phase.start }}</td><td>{{ phase.end or '—' }}</td><td>{{ phase.duration }}</td>
+            <td>{{ phase.outcome }}</td><td>{{ phase.stream }} · {{ phase.source }} · {{ phase.basis }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    <ul class="tnf-timing-streams">
+      {% for context in item.streams %}
+      {% set stream = context.stream %}
+      <li>
+        {{ context.id }} · {{ context.coverage }}
+        {% if stream.from_payload or stream.to_payload %}
+        · Payload {{ stream.from_payload or 'unknown' }} → {{ stream.to_payload or 'unknown' }}
+        {% endif %}
+        {% if stream.predicate_version %} · Readiness check {{ stream.predicate_version }}{% endif %}
+        {% if stream.poll_interval_ms %} · Poll interval {{ stream.poll_interval_ms }} ms{% endif %}
+        {% for reason, count in context.reasons %}<br>{{ reason }}{% if count > 1 %} ({{ count }}){% endif %}{% endfor %}
+      </li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endfor %}
+</section>

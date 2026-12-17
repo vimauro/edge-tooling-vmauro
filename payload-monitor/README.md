@@ -31,7 +31,7 @@ python -m payload_monitor --merge-analysis reports/analysis-2026-03-25.json --ou
 3. **Analyzes failures** by fetching Prow job logs and extracting failing test names and error signatures
 4. **Queries Sippy** for job-level regressions (pass rate drops) across edge topologies
 5. **Queries Component Readiness** for statistically significant regressions on edge topologies (SNO, TNF) vs HA
-6. **Collects timing insights** (opt-in via `--with-timing`) for install/upgrade durations across SNO/TNA/TNF topologies
+6. **Collects timing insights** (opt-in via `--with-timing`) for install/upgrade durations across SNO/TNA/TNF topologies, with [per-run TNF timelines](TNF-TIMING.md) for configured CI lanes
 7. **Generates an HTML dashboard** with health summaries, failure details, regressions, timing insights, and suggested JIRA bug links
 
 For a focused Component Readiness triage dump (counts, JIRA-linked triages, optional untriaged tests) without payload/Prow collection, use [ci-tooling/readiness-report](../ci-tooling/readiness-report/).

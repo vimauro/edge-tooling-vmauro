@@ -35,8 +35,10 @@ from ..models import (
     SuggestedBug,
     sort_versions,
 )
+from ..tnf_timing import SCHEMA_VERSION, load_timing_snapshot
 import dataclasses
 from .timing_section import render_timing_section
+from .tnf_timing_section import build_timing_view, timing_rows
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +244,8 @@ def _build_template_context(report: MonitorReport) -> dict:
     timing_html = ""
     if report.timing_report and not report.skip_timing:
         timing_html = render_timing_section(report.timing_report)
-    timing_unavailable = not report.skip_timing and not timing_html
+    tnf_timing_runs, tnf_timing_total = build_timing_view(report)
+    timing_unavailable = not report.skip_timing and not timing_html and not tnf_timing_runs
     timing_errors = [e for e in report.data_errors if e.startswith("Timing:")] if timing_unavailable else []
 
     payload_coverage_note = _payload_coverage_note(report)
@@ -293,6 +296,8 @@ def _build_template_context(report: MonitorReport) -> dict:
             r.version for r in all_regressions if r.version
         )),
         "timing_html": timing_html,
+        "tnf_timing_runs": tnf_timing_runs,
+        "tnf_timing_total": tnf_timing_total,
         "timing_unavailable": timing_unavailable,
         "timing_errors": timing_errors,
         "failure_counts": report.failure_counts,
@@ -391,6 +396,12 @@ def generate_json(report: MonitorReport, output_path: Path) -> None:
         "recurring_threshold": report.recurring_threshold,
         "persistent_threshold": report.persistent_threshold,
     }
+    timelines = timing_rows(report)
+    if timelines:
+        data["tnf_timing"] = {
+            "schema_version": SCHEMA_VERSION,
+            "runs": {run_id: asdict(row) for run_id, row in timelines.items()},
+        }
 
     for stream in report.streams:
         stream_data = {
@@ -796,4 +807,5 @@ def load_json(json_path: Path) -> MonitorReport:
         cross_topology=data.get("cross_topology", {}),
         recurring_threshold=data.get("recurring_threshold", 2),
         persistent_threshold=data.get("persistent_threshold", 3),
+        tnf_timing_snapshot=load_timing_snapshot(data.get("tnf_timing")),
     )

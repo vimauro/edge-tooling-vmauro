@@ -43,7 +43,7 @@ Start with **Edge OCP Jobs Health Overview** and **Findings Summary**, then use 
 | **Failure Analysis** | All sampled payload failures and jobs that passed on retry. Filter failures by topology, job type, release, or status and inspect Prow links and previous attempts. |
 | **Sippy Job Health Status** | The full Sippy job-health findings with pass rates and run counts. Use **View AI analysis** where available or copy the **Ask chai-bot** prompt for a manual investigation. |
 | **Component Readiness** | Test regressions in saved Sippy comparisons of edge topologies against the HA baseline. |
-| **Timing Insights** | Install and upgrade durations when collected with `--with-timing`. |
+| **Timing Insights** | Install and upgrade durations with `--with-timing`, plus [per-run TNF timelines](../payload-monitor/TNF-TIMING.md) for configured CI lanes. |
 
 Component Readiness queries the saved views listed in the repository. With no `--versions` filter it queries all 16 configured comparisons. Releases 4.18 through 4.21 have SNO comparisons, and 4.22, 4.23, 5.0 and 5.1 have SNO, TNA and TNF comparisons. For example, `--versions 5.1` queries the three 5.1 views. See the [Component Readiness lookup](edge_ocp_ci_monitor/component_readiness.py).
 
@@ -71,6 +71,7 @@ python -m edge_ocp_ci_monitor --versions 4.19,5.1 --payloads 3 \
 | `--skip-prow` | Skip local Prow artifact enrichment. Chai can still investigate selected targets using the persona's tools. |
 | `--skip-sippy` | Skip Sippy job health and Component Readiness. Blocking payload failures still qualify for Chai analysis. |
 | `--with-timing` | Include install and upgrade timing insights. Timing collection is off by default. |
+| `--from-json PATH` | Rebuild the dashboard from saved report data, including TNF timelines, without live collection or Chai. |
 | `--output PATH` | Set the HTML path. The default is `reports/report-YYYY-MM-DD.html`. |
 | `--open` | Open the dashboard in a browser when the command finishes. |
 | `--json` | Also export the full report. |

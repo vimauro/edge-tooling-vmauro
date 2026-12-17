@@ -58,7 +58,7 @@
 <!-- Tab Navigation -->
 <div class="tab-bar">
   <button class="tab-btn active" data-tab="payload-health">Payload Health</button>
-  {% if timing_html %}
+  {% if timing_html or tnf_timing_runs %}
   <button class="tab-btn" data-tab="timing-insights">Timing Insights</button>
   {% endif %}
 </div>
@@ -816,9 +816,13 @@
 </div><!-- /tab-payload-health -->
 
 <!-- Tab: Timing Insights -->
-{% if timing_html %}
+{% if timing_html or tnf_timing_runs %}
 <div class="tab-panel" id="tab-timing-insights">
 {{ timing_html | safe }}
+{% if tnf_timing_runs %}
+{% if not timing_html %}<p class="meta">Timing trends are unavailable in this report.</p>{% endif %}
+{% include "_tnf_timing.html" %}
+{% endif %}
 </div>
 {% endif %}
 

@@ -41,9 +41,15 @@ from payload_monitor.models import (
     Regression,
     StreamReport,
 )
+from payload_monitor.report.generator import _load_json, load_json
 
 from . import component_readiness, prow
-from .report import generate_html, generate_json, patch_analysis_html
+from .report import (
+    generate_html,
+    generate_json,
+    merge_analysis_data,
+    patch_analysis_html,
+)
 from .security import protect_logs, redact_data
 
 
@@ -68,7 +74,7 @@ def _latest_sippy_failure(finding: Regression) -> int:
 @protect_logs(lambda *args, **kwargs: os.environ.get("CHAI_MCP_TOKEN", "").strip())
 def collect_report(
     versions, output_path, export_json, verbose, skip_prow, skip_sippy, with_timing,
-    payloads, merge_analysis_path,
+    payloads, merge_analysis_path, from_json=None,
 ):
     """Edge OCP CI Monitor — monitor OpenShift nightly payloads for edge topology failures."""
     _setup_logging(verbose)
@@ -85,6 +91,17 @@ def collect_report(
         date_str = datetime.now().strftime("%Y-%m-%d")
         output_path = str(report_dir / f"report-{date_str}.html")
     html_path = Path(output_path)
+
+    if from_json:
+        report = load_json(Path(from_json))
+        if skip_prow:
+            report.tnf_timing_snapshot.clear()
+        if merge_analysis_path:
+            merge_analysis_data(report, _load_json(Path(merge_analysis_path), "Analysis JSON"))
+        generate_html(report, html_path)
+        if export_json:
+            generate_json(report, html_path.with_suffix(".json"))
+        return MonitorOutput(None, html_path)
 
     # Explicit local import patches existing HTML without collecting data.
     if merge_analysis_path:
@@ -137,6 +154,7 @@ def collect_report(
             cache_path = Path(config.report_dir) / "timing_cache.json"
             timing_future = pool.submit(
                 timing.collect, config, active_versions, cache_path, days=7,
+                allow_tnf_artifacts=not skip_prow,
             )
 
         try:

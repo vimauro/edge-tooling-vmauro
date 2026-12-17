@@ -20,10 +20,10 @@ logger = logging.getLogger("edge_ocp_ci_monitor")
 
 
 def _monitor_params():
-    params = deepcopy([param for param in payload_cli.main.params if param.name != "from_json"])
+    params = deepcopy(payload_cli.main.params)
     for param in params:
         if param.name == "merge_analysis_path":
-            param.help = "Patch externally supplied analysis JSON into an existing HTML report."
+            param.help = "Merge analysis JSON into an existing HTML report or replayed report."
     return params
 
 
@@ -39,7 +39,7 @@ def main(ctx, **options):
     open_browser = options.pop("open_browser", False)
     output = ctx.invoke(collect_report, **options)
     if output.report is None:
-        # Explicit --merge-analysis is a local operation, never a new AI run.
+        # Replay and explicit analysis merge are local operations.
         if open_browser:
             webbrowser.open(output.html_path.resolve().as_uri())
         return

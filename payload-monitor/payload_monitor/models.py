@@ -267,6 +267,60 @@ class MonitorReport:
     recurring_threshold: int = 2
     persistent_threshold: int = 3
     payloads_per_stream: int = 5
+    tnf_timing_snapshot: dict[str, TNFTimingRow] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TimelinePhase:
+    phase: str
+    node: str | None
+    attempt: int
+    source: str
+    time_basis: str
+    start: str
+    end: str | None = None
+    elapsed_ms: int | None = None
+    outcome: str | None = None
+    clock_regressed: bool = False
+
+
+@dataclass(frozen=True)
+class TimelineStream:
+    coverage: str
+    expected: bool = True
+    finalized: bool = False
+    phases: tuple[TimelinePhase, ...] = ()
+    reasons: dict[str, int] = field(default_factory=dict)
+    from_payload: str | None = None
+    to_payload: str | None = None
+    poll_interval_ms: int | None = None
+    predicate_version: str | None = None
+
+
+@dataclass(frozen=True)
+class TNFTimeline:
+    bucket: str
+    streams: dict[str, TimelineStream] = field(default_factory=dict)
+    schema_version: int = 1
+
+
+@dataclass(frozen=True)
+class TimelineRetry:
+    path: str
+    attempts: int
+    last_checked_at: str
+    next_retry_at: str | None
+
+
+@dataclass(frozen=True)
+class TNFTimingRow:
+    job_name: str
+    release: str
+    start_time: str
+    result: str
+    run_type: str
+    variant: dict[str, str]
+    timeline: TNFTimeline
 
 
 @dataclass
@@ -280,6 +334,9 @@ class TimingRun:
     run_type: str  # "install" or "upgrade"
     variant: dict = field(default_factory=dict)
     step_durations: dict[str, float] = field(default_factory=dict)
+    tnf_timeline: TNFTimeline | None = None
+    timeline_retries: dict[str, TimelineRetry] = field(default_factory=dict)
+    timeline_result: str | None = None
 
     @property
     def is_success(self) -> bool:

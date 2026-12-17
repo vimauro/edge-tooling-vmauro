@@ -9,14 +9,17 @@ import os
 import statistics as stats_mod
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import requests as requests_lib
 
 from ..config import Config, INSTALL_PHASES
-from ..models import TimingRun, TimingReport
+from ..models import TimelineStream, TimingRun, TimingReport
+from ..tnf_timing import CI_RESULTS, load_timeline, utc_timestamp
+from . import tnf_timing
 from .http import create_session
 
 logger = logging.getLogger(__name__)
@@ -160,8 +163,7 @@ def seed_cache_from_previous_run(cache_path: Path) -> None:
         return
 
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(resp.text)
+        _replace_cache(cache_path, resp.text)
     except OSError as e:
         logger.warning(f"Could not write seeded cache to {cache_path}: {e}")
         return
@@ -310,8 +312,15 @@ def load_cache(cache_path: Path) -> TimingReport:
         logger.warning(f"Corrupt or unreadable cache at {cache_path}, starting fresh")
         return TimingReport()
 
+    if not _is_valid_cache_payload(data):
+        logger.warning("Unexpected timing cache structure, starting fresh")
+        return TimingReport()
+
     runs = {}
     for run_id, run_data in data.get("runs", {}).items():
+        timeline = load_timeline(run_data.get("tnf_timeline"))
+        retries = tnf_timing.load_retries(run_data.get("timeline_retries"))
+        timeline_result = run_data.get("timeline_result")
         runs[run_id] = TimingRun(
             job_name=run_data["job_name"],
             topology=run_data["topology"],
@@ -322,6 +331,14 @@ def load_cache(cache_path: Path) -> TimingReport:
             run_type=run_data["run_type"],
             variant=run_data.get("variant", {}),
             step_durations=run_data.get("step_durations", {}),
+            tnf_timeline=timeline,
+            timeline_retries={
+                stream_id: retry for stream_id, retry in retries.items()
+                if timeline and stream_id in timeline.streams
+            },
+            timeline_result=(
+                timeline_result if isinstance(timeline_result, str) and timeline_result in CI_RESULTS else None
+            ),
         )
 
     return TimingReport(
@@ -333,13 +350,34 @@ def load_cache(cache_path: Path) -> TimingReport:
 
 def save_cache(report: TimingReport, cache_path: Path) -> None:
     """Save timing data to JSON cache file."""
+    runs = {run_id: asdict(run) for run_id, run in report.runs.items()}
+    for row in runs.values():
+        if row["tnf_timeline"] is None:
+            del row["tnf_timeline"]
+        if not row["timeline_retries"]:
+            del row["timeline_retries"]
+        if row["timeline_result"] is None:
+            del row["timeline_result"]
     data = {
         "last_updated": report.last_updated,
-        "runs": {run_id: asdict(run) for run_id, run in report.runs.items()},
+        "runs": runs,
         "phase_durations": report.phase_durations,
     }
+    _replace_cache(cache_path, json.dumps(data, indent=2))
+
+
+def _replace_cache(cache_path: Path, content: str) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(json.dumps(data, indent=2))
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=cache_path.parent, prefix=".timing-cache-", delete=False,
+    ) as handle:
+        temp_path = Path(handle.name)
+        try:
+            handle.write(content)
+            handle.close()
+            temp_path.replace(cache_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
 
 def prune_cache(report: TimingReport, max_age_days: int = 30) -> None:
@@ -347,11 +385,8 @@ def prune_cache(report: TimingReport, max_age_days: int = 30) -> None:
     cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
 
     def _is_recent(run: TimingRun) -> bool:
-        try:
-            run_time = datetime.fromisoformat(run.start_time.replace("Z", "+00:00"))
-            return run_time >= cutoff
-        except ValueError:
-            return False
+        run_time = _parse_sippy_timestamp(run.start_time)
+        return run_time is not None and run_time >= cutoff
 
     report.runs = {
         run_id: run for run_id, run in report.runs.items()
@@ -577,6 +612,8 @@ def collect(
     versions: list[str],
     cache_path: Path,
     days: int = 7,
+    *,
+    allow_tnf_artifacts: bool = True,
 ) -> TimingReport:
     """Collect timing data for SNO/TNA/TNF jobs across versions.
 
@@ -587,11 +624,19 @@ def collect(
     3. Fetch job runs for all jobs in parallel
     4. Fetch summaries + step durations for all new runs in parallel
     5. Fetch per-phase durations in parallel
-    6. Prune old data, save cache
+    6. Refresh configured TNF timelines, prune old data, save cache
     """
     seed_cache_from_previous_run(cache_path)
     report = load_cache(cache_path)
     cached_ids = set(report.runs.keys())
+    lanes = {
+        job: lane for job, lane in config.tnf_timing_lanes.items() if tnf_timing.valid_lane(job, lane)
+    } if allow_tnf_artifacts else {}
+    identities = {
+        run_id: (run.job_name, run.topology) for run_id, run in report.runs.items()
+    } if lanes else {}
+    identity_conflicts: set[str] = set()
+    timeline_results: dict[str, str] = {}
     logger.info(f"Timing: loaded {len(cached_ids)} cached runs")
 
     # Stage 1: Fetch jobs for all versions in parallel
@@ -642,6 +687,18 @@ def collect(
                 continue
             for r in runs:
                 rid = str(r.get("prow_id", ""))
+                if lanes and rid:
+                    identity = job_name, topology
+                    if identities.setdefault(rid, identity) != identity:
+                        identity_conflicts.add(rid)
+                    result = r.get("overall_result")
+                    if (
+                        job_name in lanes and topology == "TNF"
+                        and isinstance(result, str) and result in CI_RESULTS
+                    ):
+                        previous = timeline_results.setdefault(rid, result)
+                        if CI_RESULTS[previous] != CI_RESULTS[result]:
+                            identity_conflicts.add(rid)
                 if not rid or rid in cached_ids:
                     continue
                 if not _within_retention_window(r.get("timestamp", 0), days):
@@ -715,6 +772,12 @@ def collect(
                 pass
     report.phase_durations = phase_durations
 
+    if lanes:
+        for run_id, result in timeline_results.items():
+            if run_id in report.runs and run_id not in identity_conflicts:
+                report.runs[run_id].timeline_result = result
+        tnf_timing.refresh_timelines(report.runs, lanes, versions, days, identity_conflicts)
+
     # Update metadata, prune, save
     report.last_updated = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     prune_cache(report, max_age_days=days)
@@ -725,4 +788,24 @@ def collect(
         f"Timing: done — {len(report.runs)} total runs, "
         f"{len(successful)} successful, saved to {cache_path}"
     )
+    # Keep cached observations intact when their lane is disabled or collection is skipped.
+    for run_id, run in report.runs.items():
+        timeline = run.tnf_timeline
+        if timeline is None:
+            continue
+        lane = lanes.get(run.job_name)
+        start = utc_timestamp(run.start_time)
+        if (
+            lane is None or timeline.bucket != lane.bucket or run.topology != "TNF"
+            or run.release not in versions or run_id in identity_conflicts
+            or start is None or start < lane.enabled_after
+        ):
+            report.runs[run_id] = replace(run, tnf_timeline=None)
+        else:
+            streams = {
+                artifact.stream_id: timeline.streams.get(artifact.stream_id, TimelineStream("deferred"))
+                for artifact in lane.artifacts
+                if artifact.expected or artifact.stream_id in timeline.streams
+            }
+            report.runs[run_id] = replace(run, tnf_timeline=replace(timeline, streams=streams))
     return report

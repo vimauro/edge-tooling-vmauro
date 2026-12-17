@@ -289,7 +289,7 @@
   <button class="tab-btn dashboard-tab" id="view-failure-analysis" data-tab="failure-analysis" role="tab" aria-selected="false" aria-controls="tab-failure-analysis" type="button">Failure Analysis <span class="dashboard-count">{{ all_failing|length }}</span></button>
   {% if all_regressions %}<button class="tab-btn dashboard-tab" id="view-sippy-health" data-tab="sippy-health" role="tab" aria-selected="false" aria-controls="tab-sippy-health" type="button">Sippy Job Health Status <span class="dashboard-count">{{ all_regressions|length }}</span></button>{% endif %}
   {% if not report.skip_sippy %}<button class="tab-btn dashboard-tab" id="view-component-readiness" data-tab="component-readiness" role="tab" aria-selected="false" aria-controls="tab-component-readiness" type="button">Component Readiness{% if component_regressions %} <span class="dashboard-count">{{ component_regressions|length }}</span>{% endif %}</button>{% endif %}
-  {% if timing_html %}<button class="tab-btn dashboard-tab" id="view-timing-insights" data-tab="timing-insights" role="tab" aria-selected="false" aria-controls="tab-timing-insights" type="button">Timing Insights</button>{% endif %}
+  {% if timing_html or tnf_timing_runs %}<button class="tab-btn dashboard-tab" id="view-timing-insights" data-tab="timing-insights" role="tab" aria-selected="false" aria-controls="tab-timing-insights" type="button">Timing Insights</button>{% endif %}
 </nav>
   <button class="tab-scroll-btn tab-scroll-right" type="button" aria-label="Scroll tabs right" aria-controls="dashboard-tabs-nav"><span class="tab-scroll-icon" aria-hidden="true">&#8250;</span></button>
 </div>
@@ -628,9 +628,13 @@ Edge OCP CI Monitor finding for {{ detail.job.name }}, a {{ detail.job.job_type.
 
 </div>{% endif %}
 
-{% if timing_html %}
+{% if timing_html or tnf_timing_runs %}
 <div class="tab-panel" id="tab-timing-insights" role="tabpanel" aria-labelledby="view-timing-insights">
 {{ timing_html | safe }}
+{% if tnf_timing_runs %}
+{% if not timing_html %}<p class="meta">Timing trends are unavailable in this report.</p>{% endif %}
+{% include "_tnf_timing.html" %}
+{% endif %}
 </div>
 {% endif %}
 {% include "_jira_drafts.html" %}

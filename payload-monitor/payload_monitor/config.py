@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Optional
 
 from .models import Topology
@@ -50,6 +51,25 @@ RECURRING_THRESHOLD = 2
 PERSISTENT_THRESHOLD = 3
 
 
+@dataclass(frozen=True)
+class TimelineArtifact:
+    stream_id: str
+    path: str
+    expected: bool = True
+    required_phases: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TNFTimingLane:
+    enabled_after: datetime
+    bucket: str
+    artifacts: tuple[TimelineArtifact, ...]
+
+
+# Enable exact periodic job names here after verifying the producer and artifact upload.
+TNF_TIMING_LANES: dict[str, TNFTimingLane] = {}
+
+
 @dataclass
 class Config:
     versions: list[str] = field(default_factory=lambda: list(VERSIONS))
@@ -60,6 +80,7 @@ class Config:
     escalation_threshold: int = ESCALATION_THRESHOLD
     recurring_threshold: int = RECURRING_THRESHOLD
     persistent_threshold: int = PERSISTENT_THRESHOLD
+    tnf_timing_lanes: dict[str, TNFTimingLane] = field(default_factory=lambda: dict(TNF_TIMING_LANES))
 
     def classify_topology(self, job_name: str) -> Optional[str]:
         """Return the topology name if job_name matches any configured topology."""

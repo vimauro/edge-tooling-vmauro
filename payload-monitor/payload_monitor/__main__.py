@@ -172,6 +172,8 @@ def main(
     if from_json:
         logger.info(f"Loading report from {from_json}")
         report = load_json(Path(from_json))
+        if skip_prow:
+            report.tnf_timing_snapshot.clear()
         if merge_analysis_path:
             logger.info(f"Merging analysis from {merge_analysis_path}")
             merge_analysis(report, Path(merge_analysis_path))
@@ -225,6 +227,7 @@ def main(
             cache_path = Path(config.report_dir) / "timing_cache.json"
             timing_future = pool.submit(
                 timing.collect, config, active_versions, cache_path, days=7,
+                allow_tnf_artifacts=not skip_prow,
             )
 
         try:

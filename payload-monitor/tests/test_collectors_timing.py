@@ -899,6 +899,6 @@ class TestSeedCacheFromPreviousRun:
         mock_session.get.return_value = cache_resp
 
         cache_path = tmp_path / "nonexistent_seed_test.json"
-        with patch.object(Path, "write_text", side_effect=OSError("disk full")):
+        with patch.object(Path, "replace", side_effect=OSError("disk full")):
             timing.seed_cache_from_previous_run(cache_path)
         assert not cache_path.exists()

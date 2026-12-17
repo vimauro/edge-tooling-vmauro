@@ -1349,6 +1349,28 @@ details pre {
 .timing-section h3 {
   margin-top: 20px;
 }
+.tnf-timing-run {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.tnf-timing-run summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.tnf-timing-measurements {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.timing-table-wrap {
+  overflow-x: auto;
+}
+.tnf-timing-streams {
+  overflow-wrap: anywhere;
+}
 .timing-summary,
 .timing-variants,
 .timing-phases {
